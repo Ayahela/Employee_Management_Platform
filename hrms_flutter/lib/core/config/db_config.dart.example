@@ -1,0 +1,3 @@
+/// Copy this file's contents to db_config.dart and paste your NEW Turso token.
+const dbUrl = 'libsql://eml-radwaelsayed153.aws-eu-central-1.turso.io';
+const dbToken = 'PASTE_YOUR_NEW_TURSO_TOKEN_HERE';
