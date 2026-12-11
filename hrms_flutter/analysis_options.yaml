@@ -1,0 +1,5 @@
+# Default analyzer settings.
+analyzer:
+  exclude:
+    - build/**
+    - web/**

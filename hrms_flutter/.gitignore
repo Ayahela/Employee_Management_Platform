@@ -1,0 +1,7 @@
+.dart_tool/
+build/
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Local Turso credentials (do not commit)
+turso_secrets.json
