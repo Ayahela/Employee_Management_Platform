@@ -25,6 +25,7 @@ class HrmsMappers {
         overtime: (r['overtime'] as num).toDouble(),
         status: r['status'] as String,
         payStatus: r['pay_status'] as String,
+        role: (r['role'] as String?) ?? 'employee',
         dbId: r['id'] as String,
         phone: (r['phone'] as String?) ?? '',
         email: r['email'] as String?,

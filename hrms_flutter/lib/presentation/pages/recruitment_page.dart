@@ -1,10 +1,10 @@
 import 'package:flutter/material.dart';
 
-import '../../core/constants/app_constants.dart';
 import '../state/app_scope.dart';
 import '../state/app_state.dart';
 import '../../domain/entities/department.dart';
 import '../../domain/entities/recruitment.dart';
+import '../layout/app_page.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_table.dart';
 import '../../core/widgets/common.dart';
@@ -25,7 +25,26 @@ class _RecruitmentPageState extends State<RecruitmentPage> {
   String _query = '';
 
   void _move(AppState state, Candidate c, String stage) {
-    state.updateCandidateStage(c,stage).then((error)=>toast(error ?? '${c.name} moved to $stage in Turso'));
+    state.updateCandidateStage(c, stage).then(
+      (error) => toast(error ?? '${c.name} moved to $stage in Turso'),
+    );
+  }
+
+  Future<void> _acceptCandidate(AppState state, Candidate candidate) async {
+    final error = await state.updateCandidateStage(candidate, 'Accepted');
+    if (error != null) {
+      toast(error);
+      return;
+    }
+    if (!mounted) return;
+    toast('${candidate.name} accepted. Complete the employee details.');
+    goTo(
+      context,
+      Uri(
+        path: AppPage.employees.route,
+        queryParameters: {'newEmployee': candidate.name},
+      ).toString(),
+    );
   }
 
   void _uploadCv(AppState state) {
@@ -64,7 +83,8 @@ class _RecruitmentPageState extends State<RecruitmentPage> {
   }
 
   Widget _card(AppState state, Candidate c) {
-    final i = AppConstants.recruitmentStages.indexOf(c.stage);
+    const pipelineStages = ['Applied', 'Under Review', 'Interview', 'Rejected'];
+    final i = pipelineStages.indexOf(c.stage);
     return Container(
       margin: const EdgeInsets.only(top: 10),
       padding: const EdgeInsets.all(11),
@@ -81,17 +101,17 @@ class _RecruitmentPageState extends State<RecruitmentPage> {
         StatusBadge(c.stage),
         const SizedBox(height: 8),
         Wrap(spacing: 4, runSpacing: 4, children: [
-          if (i > 0 && i < 4) SmallButton('←', () => _move(state, c, AppConstants.recruitmentStages[i - 1])),
-          if (i < 3) ...[
-            SmallButton('→', () => _move(state, c, AppConstants.recruitmentStages[i + 1])),
-            SmallButton('Accept', () => _move(state, c, 'Accepted')),
+          if (i > 0 && i < 3) SmallButton('←', () => _move(state, c, pipelineStages[i - 1])),
+          if (i >= 0 && i < 3) ...[
+            if (i < 2) SmallButton('→', () => _move(state, c, pipelineStages[i + 1])),
+            SmallButton('Accept', () => _acceptCandidate(state, c)),
             SmallButton(
               'Reject',
               () => confirmDialog(context, title: 'Reject candidate?', message: '${c.name} will move to Rejected.', confirmLabel: 'Reject', danger: true, onConfirm: () => _move(state, c, 'Rejected')),
               danger: true,
             ),
           ],
-          if (i == 4) SmallButton('Reconsider', () => _move(state, c, 'Under Review')),
+          if (c.stage == 'Rejected') SmallButton('Reconsider', () => _move(state, c, 'Under Review')),
         ]),
       ]),
     );
@@ -102,7 +122,7 @@ class _RecruitmentPageState extends State<RecruitmentPage> {
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        for (final stage in AppConstants.recruitmentStages)
+        for (final stage in const ['Applied', 'Under Review', 'Interview', 'Rejected'])
           DragTarget<Candidate>(
             onAcceptWithDetails: (d) {
               if (d.data.stage != stage) _move(state, d.data, stage);
@@ -160,7 +180,7 @@ class _RecruitmentPageState extends State<RecruitmentPage> {
             StatData('Open positions', '${state.vacancies.where((v) => v.status == 'Active').length}', 'Active vacancies', AppColors.secondary),
             StatData('Total candidates', '${state.candidates.length}', 'In this pipeline'),
             StatData('Interviews scheduled', '${inStage('Interview')}', 'Next: 30 Nov', AppColors.warning),
-            StatData('Accepted candidates', '${inStage('Accepted')}', 'Offers accepted', AppColors.success),
+            StatData('Rejected candidates', '${inStage('Rejected')}', 'Removed after 7 days', AppColors.danger),
           ]),
           AppCard(title: 'Pipeline', note: 'Press and drag, or use the buttons', child: _board(state)),
         ] else if (_tab == 1)

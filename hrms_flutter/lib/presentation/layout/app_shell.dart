@@ -8,8 +8,9 @@ import '../pages/dashboard_page.dart';
 import '../pages/departments_page.dart';
 import '../pages/documents_page.dart';
 import '../pages/employees_page.dart';
-import '../pages/early_departure_page.dart';
+import '../pages/daily_permissions_page.dart';
 import '../pages/leave_page.dart';
+import '../pages/holiday_requests_page.dart';
 import '../pages/notifications_page.dart';
 import '../pages/payroll_page.dart';
 import '../pages/performance_page.dart';
@@ -39,11 +40,15 @@ class _AppShellState extends State<AppShell> {
     final query = Uri.parse(routeName ?? '/').queryParameters;
     return switch (widget.page) {
       AppPage.dashboard => const DashboardPage(),
-      AppPage.employees => EmployeesPage(initialQuery: query['q'] ?? ''),
+      AppPage.employees => EmployeesPage(
+        initialQuery: query['q'] ?? '',
+        initialName: query['newEmployee'] ?? '',
+      ),
       AppPage.departments => const DepartmentsPage(),
       AppPage.attendance => const AttendancePage(),
       AppPage.leave => const LeavePage(),
-      AppPage.earlyDeparture => const EarlyDeparturePage(),
+      AppPage.holidayRequests => const HolidayRequestsPage(),
+      AppPage.dailyPermissions => const DailyPermissionsPage(),
       AppPage.payroll => const PayrollPage(),
       AppPage.recruitment => const RecruitmentPage(),
       AppPage.performance => const PerformancePage(),
@@ -171,7 +176,9 @@ class _TopBar extends StatelessWidget {
               'Shortcuts to common tasks.',
               const [
                 ('Add an employee', 'Employees > Add employee'),
-                ('Approve early departure', 'Early Departure > Approve'),
+                ('Manage public holidays', 'Holidays > Public holidays'),
+                ('Review employee leave requests', 'Holiday Requests'),
+                ('Submit a daily permission', 'Daily Permissions'),
                 ('Print a payslip', 'Payroll > Payslip'),
                 ('Change access', 'User Roles & Permissions'),
               ],

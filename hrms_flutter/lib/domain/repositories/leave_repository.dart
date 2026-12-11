@@ -17,6 +17,7 @@ abstract interface class LeaveRepository {
     required DateTime requestedOn,
   });
   Future<void> updateLeaveStatus(String dbId, String status);
+  Future<void> deleteLeaveRequest(String dbId);
   Future<void> updateLeaveDays(String dbId, int days);
 
   Future<Map<String, List<int>>> getLeaveBalances(

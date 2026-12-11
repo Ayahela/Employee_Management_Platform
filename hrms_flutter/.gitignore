@@ -5,3 +5,6 @@ build/
 
 # Local Turso credentials (do not commit)
 turso_secrets.json
+
+# Local Turso credentials (EMS_UI-style config)
+lib/core/config/db_config.dart

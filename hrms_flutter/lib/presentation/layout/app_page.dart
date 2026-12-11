@@ -5,8 +5,9 @@ enum AppPage {
   employees('/employees', 'Employees', Icons.people_outline, 'People'),
   departments('/departments', 'Departments', Icons.account_tree_outlined),
   attendance('/attendance', 'Attendance', Icons.schedule),
-  leave('/leave', 'Leave Management', Icons.event_available_outlined),
-  earlyDeparture('/early-departure', 'Early Departure', Icons.exit_to_app_outlined),
+  leave('/leave', 'Holidays', Icons.event_available_outlined),
+  holidayRequests('/holiday-requests', 'Holiday Requests', Icons.event_note_outlined),
+  dailyPermissions('/daily-permissions', 'Daily Permissions', Icons.access_time),
   payroll('/payroll', 'Payroll & Salaries', Icons.payments_outlined, 'Finance & talent'),
   recruitment('/recruitment', 'Recruitment', Icons.work_outline),
   performance('/performance', 'Performance', Icons.trending_up),
@@ -27,7 +28,8 @@ enum AppPage {
   /// Profile routes carry the employee code from the users table.
   static AppPage fromRoute(String? name) {
     final path = Uri.parse(name ?? '/').path;
-    return values.firstWhere((p) => p.route == path, orElse: () => dashboard);
+    final normalizedPath = path == '/early-departure' ? '/daily-permissions' : path;
+    return values.firstWhere((p) => p.route == normalizedPath, orElse: () => dashboard);
   }
 }
 

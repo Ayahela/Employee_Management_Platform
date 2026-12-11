@@ -7,7 +7,7 @@ class EmsDb {
   EmsDb._();
   static final EmsDb instance = EmsDb._();
   Uri get _endpoint {
-    if (!TursoConfig.configured) throw StateError('Turso is not configured. Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.');
+    if (!TursoConfig.configured) throw StateError('Turso is not configured. Set dbToken in lib/core/config/db_config.dart.');
     final base = TursoConfig.databaseUrl.replaceFirst('libsql://', 'https://').replaceAll(RegExp(r'/+$'), '');
     return Uri.parse('$base/v2/pipeline');
   }

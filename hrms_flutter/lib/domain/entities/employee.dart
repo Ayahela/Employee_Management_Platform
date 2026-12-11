@@ -13,6 +13,7 @@ class Employee {
     this.deductions = 0,
     this.overtime = 0,
     this.payStatus = 'Paid',
+    this.role = 'employee',
     this.dbId,
     this.phone = '',
     this.departmentId,
@@ -28,6 +29,7 @@ class Employee {
   String position;
   String status;
   String payStatus;
+  String role;
   String phone;
   String? dbId;
   String? departmentId;

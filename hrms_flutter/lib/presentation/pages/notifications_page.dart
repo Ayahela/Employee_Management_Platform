@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../layout/app_page.dart';
 import '../state/app_scope.dart';
 import '../state/app_state.dart';
 import '../../core/utils/date_time_utils.dart';
 import '../../core/utils/format_utils.dart';
 import '../../domain/entities/notification.dart';
-import '../layout/app_page.dart';
 import '../../core/widgets/app_table.dart';
 import '../../core/widgets/common.dart';
 import '../../core/widgets/dialogs.dart';
@@ -21,40 +21,48 @@ class NotificationsPage extends StatefulWidget {
 }
 
 class _NotificationsPageState extends State<NotificationsPage> {
-  static const _tabs = ['Unread', 'All', 'Early Departure', 'Attendance', 'Contract', 'Announcement', 'Manage announcements'];
+  static const _tabs = ['Employee requests', 'Unread requests', 'Manage announcements'];
   int _tab = 0;
 
   @override
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
-    final items = state.notifications.where((n) => switch (_tab) { 0 => !n.read, 1 => true, _ => n.category == _tabs[_tab] }).toList();
+    final departureItems = state.notifications.where((n) {
+      final message = n.message.toLowerCase();
+      return message.contains('requested a daily permission to leave early today') || message.contains('submitted a') && message.contains('leave request');
+    }).toList();
+    final items = _tab == 1
+        ? departureItems.where((n) => !n.read).toList()
+        : departureItems;
 
     return PageBody(
       title: 'Notifications',
-      subtitle: 'Alerts, reminders and company announcements.',
+      subtitle: 'HR inbox for employee leave and daily-permission requests. Use Add announcement to message all employees.',
       actions: [
-        OutlinedButton(
-          onPressed: () => state.markNotificationsRead().then((error)=>toast(error ?? 'All notifications marked as read in Turso')),
-          child: const Text('Mark all as read'),
+        FilledButton.icon(
+          onPressed: () => broadcastAnnouncementForm(context, state),
+          icon: const Icon(Icons.campaign_outlined, size: 18),
+          label: const Text('Add announcement'),
         ),
-        FilledButton(onPressed: () => announcementForm(context, state), child: const Text('Create announcement')),
+        if (_tab < 2)
+          OutlinedButton(
+            onPressed: items.isEmpty ? null : () => state.markNotificationsRead().then((error)=>toast(error ?? 'Request notifications marked as read')),
+            child: const Text('Mark all as read'),
+          ),
       ],
       children: [
         PageTabs(labels: _tabs, selected: _tab, onSelect: (i) => setState(() => _tab = i)),
-        if (_tab < 6)
+        if (_tab < 2)
           AppCard(
             child: items.isEmpty
                 ? const EmptyState(title: "You're all caught up", message: 'No notifications here.')
                 : Column(children: [
                     for (final n in items)
                       ListRow(title: n.message, subtitle: '${n.category} · ${n.when}', avatar: n.category, bold: !n.read, actions: [
-                        SmallButton('Open', () {
-                          state.markNotificationRead(n);
-                          if (n.route == AppPage.notifications.route) {
-                            setState(() => _tab = 6);
-                          } else {
-                            goTo(context, n.route);
-                          }
+                        SmallButton('Review request', () => goTo(context, n.message.toLowerCase().contains('leave request') ? AppPage.holidayRequests.route : AppPage.dailyPermissions.route)),
+                        SmallButton('Mark read', () {
+                          state.markNotificationRead(n).then((error) =>
+                              toast(error ?? 'Request marked as read'));
                         }),
                       ]),
                   ]),

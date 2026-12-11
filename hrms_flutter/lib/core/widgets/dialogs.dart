@@ -5,7 +5,7 @@ import '../utils/date_time_utils.dart';
 import '../theme/app_theme.dart';
 import 'common.dart';
 
-enum FieldType { text, email, number, date, time, multiline, choice, multiChoice, select, file }
+enum FieldType { text, email, password, number, date, time, multiline, choice, multiChoice, select, file }
 
 class Field {
   const Field(this.key, this.label,
@@ -158,7 +158,12 @@ class _FormDialogState extends State<_FormDialog> {
   final Map<String, PlatformFile> _files = {};
   String? _error;
 
-  Map<String, String> get _values => {for (final e in _controllers.entries) e.key: e.value.text.trim()};
+  Map<String, String> get _values => {
+        for (final field in widget.fields)
+          field.key: field.type == FieldType.password
+              ? _controllers[field.key]!.text
+              : _controllers[field.key]!.text.trim(),
+      };
 
   @override
   void dispose() {
@@ -291,6 +296,7 @@ class _FormDialogState extends State<_FormDialog> {
           onTap: isDate ? () => _pickDate(f, c) : (isTime ? () => _pickTime(c) : null),
           onChanged: (_) => setState(() => _error = null),
           maxLines: f.type == FieldType.multiline ? 3 : 1,
+          obscureText: f.type == FieldType.password,
           keyboardType: switch (f.type) {
             FieldType.email => TextInputType.emailAddress,
             FieldType.number => TextInputType.number,

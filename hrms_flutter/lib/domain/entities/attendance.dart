@@ -95,17 +95,27 @@ class AttendanceSettings {
     this.weekendDays = const {DateTime.friday, DateTime.saturday},
   });
 
-  AttendanceSettings copyWith({double? officeLat, double? officeLng, Set<int>? weekendDays}) =>
-      AttendanceSettings(
-        startMinutes: startMinutes,
-        graceMinutes: graceMinutes,
-        workHours: workHours,
-        officeName: officeName,
+  AttendanceSettings copyWith({
+    int? startMinutes,
+    int? graceMinutes,
+    double? workHours,
+    String? officeName,
+    double? officeLat,
+    double? officeLng,
+    int? radiusM,
+    bool? gpsRequired,
+    DateTime? trackingStart,
+    Set<int>? weekendDays,
+  }) => AttendanceSettings(
+        startMinutes: startMinutes ?? this.startMinutes,
+        graceMinutes: graceMinutes ?? this.graceMinutes,
+        workHours: workHours ?? this.workHours,
+        officeName: officeName ?? this.officeName,
         officeLat: officeLat ?? this.officeLat,
         officeLng: officeLng ?? this.officeLng,
-        radiusM: radiusM,
-        gpsRequired: gpsRequired,
-        trackingStart: trackingStart,
+        radiusM: radiusM ?? this.radiusM,
+        gpsRequired: gpsRequired ?? this.gpsRequired,
+        trackingStart: trackingStart ?? this.trackingStart,
         weekendDays: weekendDays ?? this.weekendDays,
       );
 

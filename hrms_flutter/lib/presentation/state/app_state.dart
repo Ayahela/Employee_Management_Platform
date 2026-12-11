@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
 import '../../core/db/ems_db.dart';
@@ -17,6 +18,7 @@ import '../../domain/entities/employee.dart';
 import '../../domain/entities/leave_request.dart';
 import '../../domain/entities/notification.dart';
 import '../../domain/entities/performance_review.dart';
+import '../../domain/entities/performance_goal.dart';
 import '../../domain/entities/recruitment.dart';
 import '../../domain/entities/role.dart';
 import '../../domain/repositories/attendance_repository.dart';
@@ -100,10 +102,11 @@ class AppState extends ChangeNotifier {
   final List<Candidate> candidates = [];
   final Map<String, double> scores = {};
   final List<PerformanceReview> performanceReviews = [];
+  final List<PerformanceGoal> performanceGoals = [];
   final Map<String, dynamic> dashboardSummary = {};
   final EmsDb _turso = EmsDb.instance;
   final List<AppRole> roles = [];
-  final List<Map<String, dynamic>> earlyDepartureRequests = [];
+  final List<Map<String, dynamic>> dailyPermissionRequests = [];
 
   final Map<int, Map<String, List<int>>> _balancesByYear = {};
   final Map<String, List<List<bool>>> _permissions = {};
@@ -113,10 +116,13 @@ class AppState extends ChangeNotifier {
   AttendanceSettings attendanceSettings = const AttendanceSettings();
   String? attendanceError;
   String? leaveError;
+  String? workflowSetupError;
+  static bool _workflowTriggersReady = false;
 
   List<String> get departmentNames => [for (final d in departments) d.name];
   int get unread => notifications.where((n) => !n.read).length;
   int get pendingLeaves => leaves.where((l) => l.status == 'Pending').length;
+  int get pendingDailyPermissions => dailyPermissionRequests.where((r) => '${r['status'] ?? ''}'.toLowerCase() == 'pending').length;
 
   List<int> balanceOf(Employee e, {int? year}) =>
       _balancesByYear[year ?? today.year]?[e.id] ??
@@ -132,6 +138,10 @@ class AppState extends ChangeNotifier {
     final rows = await _turso.query('''
       SELECT pe.evaluation_id, pe.user_id, pe.period_type, pe.period_label,
              pe.overall_score, pe.summary, pe.evaluated_at, pe.created_at,
+             (SELECT pr.score FROM performance_ratings pr
+                WHERE pr.evaluation_id = pe.evaluation_id
+                  AND lower(pr.criterion) = 'performance percentage'
+                ORDER BY pr.rating_id DESC LIMIT 1) AS performance_percentage,
              u.full_name,
              (SELECT group_concat(title, ', ') FROM performance_goals g WHERE g.user_id = pe.user_id) AS goals,
              (SELECT group_concat(feedback, ' | ') FROM manager_feedback f WHERE f.evaluation_id = pe.evaluation_id) AS manager_feedback,
@@ -144,8 +154,14 @@ class AppState extends ChangeNotifier {
     performanceReviews
       ..clear()
       ..addAll(rows.map((r) {
-        final score = (r['overall_score'] as num?)?.toDouble() ?? 0;
-        final rating = score < 50 ? 1.0 : score < 65 ? 2.0 : score < 80 ? 3.0 : score < 90 ? 4.0 : 5.0;
+        final overall = (r['overall_score'] as num?)?.toDouble() ?? 0;
+        final storedPercentage = (r['performance_percentage'] as num?)?.toDouble();
+        // New records store the 1-5 rating in overall_score and the original
+        // percentage in performance_ratings. Older records may still hold 0-100.
+        final score = storedPercentage ?? (overall <= 5 ? overall * 20 : overall);
+        final rating = overall <= 5
+            ? overall
+            : (overall < 50 ? 1.0 : overall < 65 ? 2.0 : overall < 80 ? 3.0 : overall < 90 ? 4.0 : 5.0);
         return PerformanceReview(
           id: '${r['evaluation_id']}', employeeId: '${r['user_id']}',
           employeeName: '${r['full_name'] ?? 'Unknown'}',
@@ -159,6 +175,295 @@ class AppState extends ChangeNotifier {
       }));
     scores.clear();
     for (final review in performanceReviews) { scores[review.employeeId] = review.rating; }
+  }
+
+
+  Future<void> _loadPerformanceGoals() async {
+    if (!TursoConfig.configured) return;
+    final rows = await _turso.query('''
+      SELECT g.goal_id, g.user_id, g.title, g.description, g.target_date,
+             g.progress, g.status, g.created_at, u.full_name AS employee_name
+      FROM performance_goals g
+      LEFT JOIN users u ON u.user_id = g.user_id
+      ORDER BY COALESCE(g.target_date, '9999-12-31'), g.created_at DESC, g.goal_id DESC
+    ''');
+    performanceGoals
+      ..clear()
+      ..addAll(rows.map((r) => PerformanceGoal(
+        id: '${r['goal_id']}',
+        employeeId: '${r['user_id']}',
+        employeeName: '${r['employee_name'] ?? 'Unknown employee'}',
+        title: '${r['title'] ?? ''}',
+        description: '${r['description'] ?? ''}',
+        targetDate: DateTime.tryParse('${r['target_date'] ?? ''}'),
+        progress: ((r['progress'] as num?)?.toInt() ?? 0).clamp(0, 100),
+        status: '${r['status'] ?? 'not_started'}',
+        createdAt: DateTime.tryParse('${r['created_at'] ?? ''}'),
+      )));
+  }
+
+  Future<void> _ensureWorkflowTriggers() async {
+    if (_workflowTriggersReady) return;
+
+    await _turso.query('''
+      CREATE INDEX IF NOT EXISTS idx_early_departure_employee_date_status
+      ON early_departure_requests(employee_id, request_date, status)
+    ''');
+
+    // Older migrations used invalid categories such as "Performance" and
+    // "Early Departure". The notifications table only accepts the following
+    // lowercase categories: leave, attendance, contract, announcement, system.
+    // Drop any notification-producing trigger attached to these workflow tables,
+    // even if an older local migration gave it a different name.
+    final existing = await _turso.query("""
+      SELECT name
+      FROM sqlite_master
+      WHERE type = 'trigger'
+        AND tbl_name IN ('performance_goals', 'performance_evaluations', 'early_departure_requests', 'holidays')
+        AND lower(COALESCE(sql, '')) LIKE '%insert into notifications%'
+    """);
+    for (final row in existing) {
+      final name = '${row['name'] ?? ''}';
+      if (RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(name)) {
+        await _turso.query('DROP TRIGGER IF EXISTS "$name"');
+      }
+    }
+
+    // Explicitly remove historic trigger names from earlier migrations too.
+    const legacyNames = [
+      'trg_hrms_goal_progress_employee_v1',
+      'trg_hrms_performance_created_employee_v1',
+      'trg_hrms_performance_updated_employee_v1',
+      'trg_hrms_early_departure_to_hr_v1',
+      'trg_hrms_early_departure_to_hr_v2',
+      'trg_hrms_goal_created_employee_v2',
+      'trg_hrms_goal_progress_employee_v2',
+      'trg_hrms_goal_details_employee_v2',
+      'trg_hrms_goal_deleted_employee_v2',
+      'trg_hrms_performance_created_employee_v2',
+      'trg_hrms_performance_updated_employee_v2',
+      'trg_hrms_early_departure_to_hr_v3',
+      'trg_hrms_goal_created_employee_v3',
+      'trg_hrms_goal_progress_employee_v3',
+      'trg_hrms_goal_details_employee_v3',
+      'trg_hrms_goal_deleted_employee_v3',
+      'trg_hrms_performance_created_employee_v3',
+      'trg_hrms_performance_updated_employee_v3',
+      'trg_hrms_early_departure_to_hr_v4',
+      'trg_hrms_holiday_created_employee_v1',
+      'trg_hrms_holiday_created_employee_v2',
+    ];
+    for (final name in legacyNames) {
+      await _turso.query('DROP TRIGGER IF EXISTS $name');
+    }
+
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_goal_created_employee_v3
+      AFTER INSERT ON performance_goals
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        VALUES (NEW.user_id, 'system', 'A new performance goal was assigned: ' || COALESCE(NEW.title, 'Performance goal') || '.', 0);
+      END
+    ''');
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_goal_progress_employee_v3
+      AFTER UPDATE OF progress ON performance_goals
+      WHEN OLD.progress IS NOT NEW.progress
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        VALUES (NEW.user_id, 'system', 'Progress on your goal "' || COALESCE(NEW.title, 'Performance goal') || '" is now ' || COALESCE(NEW.progress, 0) || '%.', 0);
+      END
+    ''');
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_goal_details_employee_v3
+      AFTER UPDATE OF title, description, target_date ON performance_goals
+      WHEN OLD.title IS NOT NEW.title OR OLD.description IS NOT NEW.description OR OLD.target_date IS NOT NEW.target_date
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        VALUES (NEW.user_id, 'system', 'Your performance goal "' || COALESCE(NEW.title, 'Performance goal') || '" was updated.', 0);
+      END
+    ''');
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_goal_deleted_employee_v3
+      BEFORE DELETE ON performance_goals
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        VALUES (OLD.user_id, 'system', 'The performance goal "' || COALESCE(OLD.title, 'Performance goal') || '" was removed.', 0);
+      END
+    ''');
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_performance_created_employee_v3
+      AFTER INSERT ON performance_evaluations
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        VALUES (NEW.user_id, 'system', 'A performance evaluation was added for ' || COALESCE(NEW.period_label, 'your review period') || '.', 0);
+      END
+    ''');
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_performance_updated_employee_v3
+      AFTER UPDATE OF overall_score, summary, status, evaluated_at ON performance_evaluations
+      WHEN OLD.overall_score IS NOT NEW.overall_score OR OLD.summary IS NOT NEW.summary OR OLD.status IS NOT NEW.status OR OLD.evaluated_at IS NOT NEW.evaluated_at
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        VALUES (NEW.user_id, 'system', 'Your performance evaluation for ' || COALESCE(NEW.period_label, 'the current period') || ' was updated.', 0);
+      END
+    ''');
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_daily_permission_to_hr_v1
+      AFTER INSERT ON early_departure_requests
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        SELECT hr.user_id,
+               'leave',
+               COALESCE((SELECT e.full_name FROM users e WHERE CAST(e.user_id AS TEXT) = CAST(NEW.employee_id AS TEXT) LIMIT 1), 'An employee') ||
+               ' requested a daily permission to leave early today at ' || COALESCE(NEW.departure_time, '') ||
+               CASE WHEN COALESCE(NEW.reason, '') = '' THEN '' ELSE '. Reason: ' || NEW.reason END,
+               0
+        FROM users hr
+        WHERE COALESCE(hr.is_active, 1) = 1
+          AND lower(trim(COALESCE(hr.role, 'employee'))) <> 'employee';
+
+        INSERT INTO notifications (user_id, category, message, is_read)
+        SELECT NULL, 'leave',
+               COALESCE((SELECT e.full_name FROM users e WHERE CAST(e.user_id AS TEXT) = CAST(NEW.employee_id AS TEXT) LIMIT 1), 'An employee') ||
+               ' requested a daily permission to leave early today at ' || COALESCE(NEW.departure_time, '') ||
+               CASE WHEN COALESCE(NEW.reason, '') = '' THEN '' ELSE '. Reason: ' || NEW.reason END,
+               0
+        WHERE NOT EXISTS (
+          SELECT 1 FROM users hr
+          WHERE COALESCE(hr.is_active, 1) = 1
+            AND lower(trim(COALESCE(hr.role, 'employee'))) <> 'employee'
+        );
+      END
+    ''');
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_daily_permission_decision_employee_v1
+      AFTER UPDATE OF status ON early_departure_requests
+      WHEN OLD.status IS NOT NEW.status
+        AND NEW.status IN ('Approved', 'Rejected')
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        VALUES (
+          CAST(NEW.employee_id AS INTEGER),
+          'leave',
+          'Your daily permission to leave early today at ' || COALESCE(NEW.departure_time, '') || ' was ' || NEW.status || '.',
+          0
+        );
+      END
+    ''');
+    await _turso.query('''
+      CREATE TRIGGER trg_hrms_holiday_created_employee_v2
+      AFTER INSERT ON holidays
+      BEGIN
+        INSERT INTO notifications (user_id, category, message, is_read)
+        SELECT user_id, 'announcement',
+               'Company holiday added: ' || COALESCE(NEW.name, 'Public holiday') || ' on ' || COALESCE(NEW.holiday_date, '') || '.',
+               0
+        FROM users
+        WHERE COALESCE(is_active, 1) = 1 AND lower(trim(COALESCE(role, 'employee'))) = 'employee';
+      END
+    ''');
+    _workflowTriggersReady = true;
+  }
+  Future<void> _purgePreviousMonthDepartureRequests() async {
+    // Requests remain visible during the first day of a new month. On day 2
+    // (or the next time the app opens after it), clear all requests from prior months.
+    if (today.day < 2) return;
+    final firstDayOfMonth = isoDate(DateTime(today.year, today.month, 1));
+    await _turso.query(
+      'DELETE FROM early_departure_requests WHERE date(request_date) < ?',
+      [firstDayOfMonth],
+    );
+  }
+
+  Future<void> _refreshNotifications() async {
+    final rows = await _turso.query('''
+      SELECT n.notification_id, n.category, n.message, n.is_read, n.created_at
+      FROM notifications n
+      LEFT JOIN users recipient ON recipient.user_id = n.user_id
+      WHERE (lower(n.message) LIKE '%requested a daily permission to leave early today%' OR lower(n.message) LIKE '%submitted a%leave request%')
+        AND (n.user_id IS NULL OR lower(trim(COALESCE(recipient.role, ''))) <> 'employee')
+      ORDER BY n.created_at DESC, n.notification_id DESC
+    ''');
+    notifications
+      ..clear()
+      ..addAll(rows.map((r) => AppNotification(
+        '${r['category']}', '${r['message']}', '${r['created_at']}',
+        AppPage.notifications.route,
+        (r['is_read'] as num?)?.toInt() == 1,
+        '${r['notification_id']}',
+      )));
+  }
+
+  String _goalStatus(int progress) => progress >= 100
+      ? 'completed'
+      : progress <= 0
+          ? 'not_started'
+          : 'in_progress';
+
+  Future<String?> savePerformanceGoal({
+    String? goalId,
+    required Employee employee,
+    required String title,
+    required String description,
+    DateTime? targetDate,
+  }) async {
+    if (!TursoConfig.configured) return 'Turso is not configured.';
+    if (employee.dbId == null) return 'Employee does not have a Turso user_id.';
+    if (title.trim().isEmpty) return 'Enter a goal title.';
+    try {
+      final userId = int.parse(employee.dbId!);
+      if (goalId == null) {
+        await _turso.query('''
+          INSERT INTO performance_goals
+            (goal_id, user_id, set_by, title, description, target_date, progress, status)
+          SELECT COALESCE(MAX(goal_id), 0) + 1, ?, NULL, ?, ?, ?, 0, 'not_started'
+          FROM performance_goals
+        ''', [userId, title.trim(), description.trim(), targetDate == null ? null : isoDate(targetDate)]);
+      } else {
+        await _turso.query('''
+          UPDATE performance_goals
+          SET user_id = ?, title = ?, description = ?, target_date = ?
+          WHERE goal_id = ?
+        ''', [userId, title.trim(), description.trim(), targetDate == null ? null : isoDate(targetDate), int.parse(goalId)]);
+      }
+      await _loadPerformanceGoals();
+      await _refreshNotifications();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
+  }
+
+  Future<String?> updatePerformanceGoalProgress(String goalId, int progress) async {
+    if (!TursoConfig.configured) return 'Turso is not configured.';
+    final value = progress.clamp(0, 100);
+    try {
+      await _turso.query(
+        'UPDATE performance_goals SET progress = ?, status = ? WHERE goal_id = ?',
+        [value, _goalStatus(value), int.parse(goalId)],
+      );
+      await _loadPerformanceGoals();
+      await _refreshNotifications();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
+  }
+
+  Future<String?> deletePerformanceGoal(String goalId) async {
+    if (!TursoConfig.configured) return 'Turso is not configured.';
+    try {
+      await _turso.query('DELETE FROM performance_goals WHERE goal_id = ?', [int.parse(goalId)]);
+      await _loadPerformanceGoals();
+      await _refreshNotifications();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
   }
 
 
@@ -182,22 +487,33 @@ class AppState extends ChangeNotifier {
     required double performanceScore, required String goals,
     required String managerFeedback, required String improvementPlan,
   }) async {
-    if (!TursoConfig.configured) return 'Configure Turso using TURSO_DATABASE_URL and TURSO_AUTH_TOKEN.';
+    if (!TursoConfig.configured) return 'Configure Turso by setting dbToken in lib/core/config/db_config.dart.';
     if (performance.trim().isEmpty) return 'Enter the performance description.';
     if (performanceScore < 0 || performanceScore > 100) return 'Performance must be between 0 and 100.';
     try {
       if (employee.dbId == null) return 'Employee does not have a Turso user_id.';
       final userId = int.parse(employee.dbId!);
+      final rating = performanceScore < 50 ? 1 : performanceScore < 65 ? 2 : performanceScore < 80 ? 3 : performanceScore < 90 ? 4 : 5;
       final inserted = await _turso.query('''
         INSERT INTO performance_evaluations
-          (evaluation_id,user_id, period_type, period_label, overall_score, status, summary, evaluated_at)
-        SELECT COALESCE(MAX(evaluation_id),0)+1, ?, ?, ?, ?, 'completed', ?, CURRENT_TIMESTAMP FROM performance_evaluations
+          (evaluation_id, user_id, period_type, period_label, overall_score, status, summary, evaluated_at)
+        VALUES (
+          (SELECT COALESCE(MAX(evaluation_id), 0) + 1 FROM performance_evaluations),
+          ?, ?, ?, ?, 'completed', ?, strftime('%Y-%m-%d %H:%M:%f', 'now')
+        )
+        ON CONFLICT(user_id, period_type, period_label)
+        DO UPDATE SET
+          overall_score = excluded.overall_score,
+          status = excluded.status,
+          summary = excluded.summary,
+          evaluated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
         RETURNING evaluation_id
-      ''', [userId, cycle.toLowerCase(), DateTime.now().toIso8601String().substring(0, 7), performanceScore, performance.trim()]);
+      ''', [userId, cycle.toLowerCase(), DateTime.now().toIso8601String().substring(0, 7), rating, performance.trim()]);
       if (inserted.isEmpty) throw Exception('The evaluation was not created.');
       final evaluationId = (inserted.first['evaluation_id'] as num).toInt();
-      final rating = performanceScore < 50 ? 1 : performanceScore < 65 ? 2 : performanceScore < 80 ? 3 : performanceScore < 90 ? 4 : 5;
-      await _turso.query('INSERT INTO performance_ratings (rating_id,evaluation_id, criterion, score) SELECT COALESCE(MAX(rating_id),0)+1,?,?,? FROM performance_ratings', [evaluationId, 'Overall rating ($rating/5)', rating]);
+      await _turso.query("DELETE FROM performance_ratings WHERE evaluation_id = ? AND criterion IN ('Overall rating', 'Performance percentage')", [evaluationId]);
+      await _turso.query('INSERT INTO performance_ratings (rating_id,evaluation_id, criterion, score) SELECT COALESCE(MAX(rating_id),0)+1,?,?,? FROM performance_ratings', [evaluationId, 'Overall rating', rating]);
+      await _turso.query('INSERT INTO performance_ratings (rating_id,evaluation_id, criterion, score) SELECT COALESCE(MAX(rating_id),0)+1,?,?,? FROM performance_ratings', [evaluationId, 'Performance percentage', performanceScore]);
       if (goals.trim().isNotEmpty) {
         for (final goal in goals.split('\n').map((v) => v.trim()).where((v) => v.isNotEmpty)) {
           await _turso.query("INSERT INTO performance_goals (goal_id,user_id, set_by, title, description, progress, status) SELECT COALESCE(MAX(goal_id),0)+1,?,NULL,?,'',0,'not_started' FROM performance_goals", [userId, goal]);
@@ -210,6 +526,8 @@ class AppState extends ChangeNotifier {
         await _turso.query("INSERT INTO improvement_plans (plan_id,user_id, created_by, evaluation_id, title, action_steps, status) SELECT COALESCE(MAX(plan_id),0)+1,?,NULL,?,'Performance improvement plan',?,'active' FROM improvement_plans", [userId, evaluationId, improvementPlan.trim()]);
       }
       await _loadPerformance();
+      await _loadPerformanceGoals();
+      await _refreshNotifications();
       notifyListeners();
       return null;
     } catch (e) {
@@ -221,11 +539,13 @@ class AppState extends ChangeNotifier {
 
   Future<void> load() async {
     if (!TursoConfig.configured) {
-      loadError = 'Turso is not configured. Set TURSO_AUTH_TOKEN before running the app.';
+      loadError = 'Turso is not configured. Set dbToken in lib/core/config/db_config.dart before running the app.';
       loading = false; notifyListeners(); return;
     }
     loading = true; loadError = null; notifyListeners();
     try {
+      await _ensureWorkflowTriggers();
+      await _purgePreviousMonthDepartureRequests();
       final loadedDepts = await _departmentRepo!.getDepartments(const {});
       final loadedEmps = await _employeeRepo!.getEmployees(loadedDepts);
       final byId = <String, Employee>{for (final e in loadedEmps) e.dbId!: e};
@@ -234,16 +554,39 @@ class AppState extends ChangeNotifier {
       employees..clear()..addAll(loadedEmps);
       departments..clear()..addAll(resolvedDepts);
       documents..clear()..addAll(loadedDocs); recount();
-      await _loadLeave(byId); // Holidays only; annual leave is intentionally disabled.
+      await _loadLeave(byId);
       await _loadAttendance();
       await _loadPerformance();
+      await _loadPerformanceGoals();
       await _loadDashboardSummary();
       await _loadOtherTursoModules();
     } catch (e) { loadError = ErrorMapper.toUserMessage(e); }
     finally { loading = false; notifyListeners(); }
   }
 
+  Future<void> _prepareRecruitmentPipeline() async {
+    // Add the rejection timestamp without disturbing existing vacancy/employee data.
+    try {
+      await _turso.query('ALTER TABLE candidates ADD COLUMN rejected_at TEXT');
+    } catch (_) {
+      // The column already exists on databases that have run this update before.
+    }
+
+    await _turso.query('CREATE TABLE IF NOT EXISTS app_migrations (migration_key TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+    final migration = await _turso.query("SELECT migration_key FROM app_migrations WHERE migration_key='clear_initial_recruitment_pipeline_v1' LIMIT 1");
+    if (migration.isEmpty) {
+      // One-time cleanup requested by the user. This does not run on later launches.
+      await _turso.query('DELETE FROM candidates');
+      await _turso.query("INSERT OR IGNORE INTO app_migrations(migration_key) VALUES ('clear_initial_recruitment_pipeline_v1')");
+    }
+
+    // Legacy rejected records start their seven-day retention window on this update.
+    await _turso.query("UPDATE candidates SET rejected_at=CURRENT_TIMESTAMP WHERE stage='Rejected' AND rejected_at IS NULL");
+    await _turso.query("DELETE FROM candidates WHERE stage='Rejected' AND rejected_at IS NOT NULL AND datetime(rejected_at) <= datetime('now','-7 days')");
+  }
+
   Future<void> _loadOtherTursoModules() async {
+    await _prepareRecruitmentPipeline();
     final month = DateTime.now().toIso8601String().substring(0, 7);
     final salaryRows = await _turso.query("SELECT user_id,basic,bonus,deductions,overtime,pay_status FROM monthly_salaries WHERE period=?", [month]);
     final salaries = {for (final r in salaryRows) '${r['user_id']}': r};
@@ -256,19 +599,31 @@ class AppState extends ChangeNotifier {
       e.overtime=(r['overtime'] as num?)?.toDouble() ?? 0;
       e.payStatus='${r['pay_status'] ?? 'Pending'}';
     }
-    final nRows = await _turso.query('SELECT notification_id,category,message,is_read,created_at FROM notifications ORDER BY created_at DESC');
-    notifications..clear()..addAll(nRows.map((r)=>AppNotification('${r['category']}','${r['message']}','${r['created_at']}',AppPage.notifications.route,(r['is_read'] as num?)?.toInt()==1,'${r['notification_id']}')));
+    await _refreshNotifications();
     final aRows = await _turso.query('SELECT announcement_id,title,body,audience,publish_date,status FROM announcements ORDER BY COALESCE(publish_date,created_at) DESC');
-    announcements..clear()..addAll(aRows.map((r)=>Announcement('${r['title']}','${r['body']??''}','${r['audience']}',DateTime.tryParse('${r['publish_date']??''}')??DateTime.now(),'${r['status']}',dbId:'${r['announcement_id']}')));
+    String displayAnnouncementStatus(Object? raw) {
+      final value = '${raw ?? 'draft'}'.trim().toLowerCase();
+      if (value.isEmpty) return 'Draft';
+      return value[0].toUpperCase() + value.substring(1);
+    }
+    announcements..clear()..addAll(aRows.map((r)=>Announcement('${r['title']}','${r['body']??''}','${r['audience']}',DateTime.tryParse('${r['publish_date']??''}')??DateTime.now(),displayAnnouncementStatus(r['status']),dbId:'${r['announcement_id']}')));
     final vRows = await _turso.query('SELECT vacancy_id,title,department,openings,status FROM vacancies ORDER BY vacancy_id DESC');
     vacancies..clear()..addAll(vRows.map((r)=>Vacancy('${r['title']}','${r['department']??''}',(r['openings'] as num?)?.toInt()??1,'${r['status']}','${r['vacancy_id']}')));
-    final cRows = await _turso.query('SELECT candidate_id,name,position,applied,stage FROM candidates ORDER BY candidate_id DESC');
+    final cRows = await _turso.query("SELECT candidate_id,name,position,applied,stage FROM candidates WHERE lower(stage) <> 'accepted' ORDER BY candidate_id DESC");
     candidates..clear()..addAll(cRows.map((r)=>Candidate('${r['name']}','${r['position']??''}','${r['applied']??''}','${r['stage']}',dbId:'${r['candidate_id']}')));
     final roleRows = await _turso.query("SELECT r.name,r.description,(SELECT COUNT(*) FROM users u WHERE lower(u.role)=lower(r.name)) AS user_count FROM roles r ORDER BY r.name");
     roles..clear()..addAll(roleRows.map((r)=>AppRole('${r['name']}','${r['description']??''}',(r['user_count'] as num?)?.toInt()??0)));
     // Early-departure requests are deliberately queried separately from annual leave.
-    final earlyRows = await _turso.query('SELECT id,employee_id,request_date,departure_time,reason,status,approved_by,decided_at,created_at FROM early_departure_requests ORDER BY created_at DESC');
-    earlyDepartureRequests..clear()..addAll(earlyRows);
+    final earlyRows = await _turso.query('''
+      SELECT r.id, r.employee_id, r.request_date, r.departure_time, r.reason,
+             r.status, r.approved_by, r.decided_at, r.created_at,
+             u.full_name AS employee_name, d.name AS department_name
+      FROM early_departure_requests r
+      LEFT JOIN users u ON CAST(u.user_id AS TEXT) = CAST(r.employee_id AS TEXT)
+      LEFT JOIN departments d ON d.department_id = u.department_id
+      ORDER BY date(r.request_date) DESC, r.created_at DESC
+    ''');
+    dailyPermissionRequests..clear()..addAll(earlyRows);
   }
 
   Future<void> _loadLeave(Map<String, Employee> byId) async {
@@ -307,7 +662,11 @@ class AppState extends ChangeNotifier {
     attendanceError = null;
     try {
       final settings = await _attendanceRepo!.getSettings();
-      if (settings != null) attendanceSettings = settings;
+      if (settings != null) {
+        attendanceSettings = settings.copyWith(
+          weekendDays: settings.weekendDays,
+        );
+      }
       attendance.clear();
       _loadedMonths.clear();
       await _fetchMonth(today);
@@ -396,6 +755,7 @@ class AppState extends ChangeNotifier {
       return 'Still saving this employee. Try again in a second.';
     }
     if (todayRecordOf(e) != null) return '${e.name} already checked in today.';
+    if (!isWorkingDay(day)) return 'Check-in is unavailable on weekends and company holidays.';
     if (approvedLeaveOn(e, day)) return '${e.name} is on approved leave today.';
 
     final lateMin = attendanceSettings.lateMinutesFor(now);
@@ -482,6 +842,7 @@ class AppState extends ChangeNotifier {
       return DateTime(day.year, day.month, day.day, h, m);
     }
 
+    if (!isWorkingDay(day)) return 'Attendance cannot be entered on weekends or company holidays.';
     final inAt = at(checkInTime);
     final outAt = at(checkOutTime);
     if (inAt == null) return 'Check-in time is required.';
@@ -544,14 +905,16 @@ class AppState extends ChangeNotifier {
   }
 
   Future<String?> saveAttendanceSettings(AttendanceSettings s) async {
+    // Persist exactly the weekend days selected by HR; Friday is not forced.
+    final normalized = s.copyWith(weekendDays: s.weekendDays);
     if (_hasBackend) {
       try {
-        await _attendanceRepo!.saveSettings(s);
+        await _attendanceRepo!.saveSettings(normalized);
       } catch (err) {
         return ErrorMapper.toUserMessage(err);
       }
     }
-    attendanceSettings = s;
+    attendanceSettings = normalized;
     notifyListeners();
     return null;
   }
@@ -686,6 +1049,18 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  Future<String?> deleteLeaveRequest(LeaveRequest leave) async {
+    if (leave.dbId == null) return 'This request has no database reference. Refresh and try again.';
+    try {
+      await _leaveRepo!.deleteLeaveRequest(leave.dbId!);
+      leaves.removeWhere((item) => item.dbId == leave.dbId);
+      notifyListeners();
+      return null;
+    } catch (err) {
+      return ErrorMapper.toUserMessage(err);
+    }
+  }
+
   Future<String?> saveBalance(Employee e, List<int> days, String reason) async {
     if (_hasBackend) {
       if (e.dbId == null) return 'Still saving this employee. Try again in a second.';
@@ -762,9 +1137,10 @@ class AppState extends ChangeNotifier {
     _syncHolidayKeys();
     try {
       await _recalculateLeavesForHolidayChange(previous);
+      if (_hasBackend) await _refreshNotifications();
     } catch (err) {
       notifyListeners();
-      return 'Holiday added, but leave balances could not be updated: ${ErrorMapper.toUserMessage(err)}';
+      return 'Holiday added, but related data could not be refreshed: ${ErrorMapper.toUserMessage(err)}';
     }
     notifyListeners();
     return null;
@@ -806,6 +1182,7 @@ class AppState extends ChangeNotifier {
     Employee draft, {
     Uint8List? photoBytes,
     String? photoName,
+    String? password,
   }) async {
     if (existing == null) {
       draft.photoBytes = photoBytes ?? draft.photoBytes;
@@ -814,10 +1191,16 @@ class AppState extends ChangeNotifier {
         recount();
       });
       if (!_hasBackend) return null;
+      if (password == null || password.length < 6) {
+        employees.remove(draft);
+        recount();
+        return 'A password of at least 6 characters is required.';
+      }
       try {
         draft.dbId = await _employeeRepo!.createEmployee(
           draft,
           _departmentIdFor(draft.department),
+          password,
         );
       } catch (e) {
         update(() {
@@ -879,6 +1262,7 @@ class AppState extends ChangeNotifier {
           ..hired = draft.hired
           ..basic = draft.basic
           ..status = draft.status
+          ..role = draft.role
           ..photoPath = draft.photoPath
           ..photoUrl = draft.photoUrl
           ..photoBytes = draft.photoBytes;
@@ -1050,27 +1434,113 @@ class AppState extends ChangeNotifier {
   Future<String?> documentUrl(String path) async =>
       _documentRepo?.getSignedUrl(path);
 
-  // -------------------------------------------------- Turso-backed modules
-
-  Future<String?> submitEarlyDeparture(Employee employee, String time, String reason) async {
-    if (!TursoConfig.configured || employee.dbId == null) return 'Turso connection or employee ID is missing.';
+  Future<String?> renewDocument(DocumentRecord document, DateTime expires, {required Uint8List bytes, required String fileName}) async {
+    if (!TursoConfig.configured || document.dbId == null) return 'Turso connection or document ID is missing.';
+    if (bytes.isEmpty) return 'The replacement document is empty.';
+    if (bytes.length > 10 * 1024 * 1024) return 'The file must be 10 MB or smaller.';
     try {
-      final rows = await _turso.query('''INSERT INTO early_departure_requests
-        (employee_id,request_date,departure_time,reason,status)
-        VALUES(?,date('now','+2 hours'),?,?,'Pending') RETURNING id,employee_id,request_date,departure_time,reason,status,created_at''',
-        [employee.dbId, time, reason]);
-      if (rows.isNotEmpty) earlyDepartureRequests.insert(0, rows.first);
-      notifyListeners(); return null;
+      final path = 'data:${_documentMime(fileName)};base64,${base64Encode(bytes)}';
+      await _turso.query('UPDATE employee_documents SET file_name=?, file_path=?, expires_at=? WHERE document_id=?', [fileName, path, isoDate(expires), int.parse(document.dbId!)]);
+      final index = documents.indexOf(document);
+      if (index >= 0) {
+        documents[index] = DocumentRecord(document.employee, document.type, DateTime.now(), expires,
+          _documentService.computeStatus(expires, DateTime.now()), dbId: document.dbId, employeeId: document.employeeId, path: path);
+      }
+      notifyListeners();
+      return null;
     } catch (e) { return ErrorMapper.toUserMessage(e); }
   }
 
-  Future<String?> reviewEarlyDeparture(String id, String status) async {
+  // -------------------------------------------------- Turso-backed modules
+
+  Future<String?> submitDailyPermission(
+    Employee employee,
+    String time,
+    String reason,
+  ) async {
+    if (!TursoConfig.configured || employee.dbId == null) {
+      return 'Turso connection or employee ID is missing.';
+    }
+    // Daily permissions are always for today. The date is set internally and
+    // is never selected by the requester.
+    final requestedDate = today;
+    final timeMatch = RegExp(r'^(?:[01]\d|2[0-3]):[0-5]\d$').hasMatch(time.trim());
+    if (!timeMatch) return 'Choose a valid departure time.';
+    if (reason.trim().isEmpty) return 'Enter a reason for leaving early.';
+    final parts = time.split(':').map(int.parse).toList();
+    final requestedMinutes = parts[0] * 60 + parts[1];
+    final nowMinutes = DateTime.now().hour * 60 + DateTime.now().minute;
+    if (requestedMinutes <= nowMinutes) return 'Choose a departure time later than the current time.';
     try {
-      await _turso.query("UPDATE early_departure_requests SET status=?,decided_at=datetime('now') WHERE id=?", [status,id]);
-      final row=earlyDepartureRequests.where((r)=>'${r['id']}'==id).firstOrNull;
-      if(row!=null) { row['status']=status; row['decided_at']=DateTime.now().toIso8601String(); }
-      notifyListeners(); return null;
-    } catch(e) { return ErrorMapper.toUserMessage(e); }
+      await _purgePreviousMonthDepartureRequests();
+      final duplicate = await _turso.query('''
+        SELECT id FROM early_departure_requests
+        WHERE employee_id = ? AND request_date = ? AND status = 'Pending'
+        LIMIT 1
+      ''', [employee.dbId, isoDate(requestedDate)]);
+      if (duplicate.isNotEmpty) {
+        return 'This employee already has a pending daily permission request for today.';
+      }
+      final rows = await _turso.query('''
+        INSERT INTO early_departure_requests
+          (employee_id, request_date, departure_time, reason, status)
+        VALUES (?, ?, ?, ?, 'Pending')
+        RETURNING id, employee_id, request_date, departure_time, reason, status, approved_by, decided_at, created_at
+      ''', [employee.dbId, isoDate(requestedDate), time.trim(), reason.trim()]);
+      if (rows.isNotEmpty) {
+        dailyPermissionRequests.insert(0, {
+          ...rows.first,
+          'employee_name': employee.name,
+          'department_name': employee.department,
+        });
+      }
+      await _refreshNotifications();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
+  }
+
+  Future<String?> reviewDailyPermission(String id, String status) async {
+    if (!const ['Approved', 'Rejected'].contains(status)) {
+      return 'Invalid decision status.';
+    }
+    try {
+      final existing = await _turso.query(
+        "SELECT id FROM early_departure_requests WHERE id = ? AND status = 'Pending' LIMIT 1",
+        [id],
+      );
+      if (existing.isEmpty) return 'This request has already been reviewed or no longer exists.';
+      await _turso.query('''
+        UPDATE early_departure_requests
+        SET status = ?, approved_by = 'HR', decided_at = datetime('now')
+        WHERE id = ? AND status = 'Pending'
+      ''', [status, id]);
+      final row = dailyPermissionRequests.where((r) => '${r['id']}' == id).firstOrNull;
+      if (row != null) {
+        row['status'] = status;
+        row['approved_by'] = 'HR';
+        row['decided_at'] = DateTime.now().toIso8601String();
+      }
+      await _refreshNotifications();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
+  }
+
+  Future<String?> deleteDailyPermission(String id) async {
+    try {
+      await _turso.query('DELETE FROM early_departure_requests WHERE id = ?', [id]);
+      dailyPermissionRequests.removeWhere((r) => '${r['id']}' == id);
+      await _refreshNotifications();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
   }
 
   Future<String?> savePayroll(Employee e, {double? basic, double? bonus, double? deductions}) async {
@@ -1079,34 +1549,99 @@ class AppState extends ChangeNotifier {
     try {
       final rows=await _turso.query('SELECT salary_id FROM monthly_salaries WHERE user_id=? AND period=? LIMIT 1',[int.parse(e.dbId!),period]);
       final values=[basic??e.basic,bonus??e.bonus,deductions??e.deductions,e.overtime,e.payStatus];
-      if(rows.isEmpty) { await _turso.query('INSERT INTO monthly_salaries(salary_id,user_id,period,basic,bonus,deductions,overtime,pay_status) SELECT COALESCE(MAX(salary_id),0)+1,?,?,?,?,?,?,? FROM monthly_salaries',[int.parse(e.dbId!),period,...values]); }
+      if(rows.isEmpty) { await _turso.query('INSERT INTO monthly_salaries(salary_id,user_id,period,basic,bonus,deductions,overtime,pay_status) VALUES ((SELECT COALESCE(MAX(salary_id),0)+1 FROM monthly_salaries),?,?,?,?,?,?,?)',[int.parse(e.dbId!),period,...values]); }
       else { await _turso.query('UPDATE monthly_salaries SET basic=?,bonus=?,deductions=?,overtime=?,pay_status=? WHERE salary_id=?',[...values,rows.first['salary_id']]); }
       if(basic!=null) e.basic=basic; if(bonus!=null) e.bonus=bonus; if(deductions!=null) e.deductions=deductions;
       notifyListeners(); return null;
     } catch(e) { return ErrorMapper.toUserMessage(e); }
   }
 
-  Future<String?> addPayrollAdjustment(Employee e, {required bool isBonus, required double amount, required String reason}) async {
-    if (!TursoConfig.configured || e.dbId == null) return 'Turso connection or employee ID is missing.';
-    final period=DateTime.now().toIso8601String().substring(0,7);
+  Future<String?> addPayrollAdjustment(
+    Employee e, {
+    required bool isBonus,
+    required double amount,
+    required String reason,
+  }) async {
+    if (!TursoConfig.configured) {
+      return 'Turso connection is not configured.';
+    }
+
+    final userId = int.tryParse(e.dbId ?? '');
+    if (userId == null) {
+      return 'The employee ID is missing or invalid.';
+    }
+    if (!amount.isFinite || amount <= 0) {
+      return 'Enter an amount greater than zero.';
+    }
+    if (reason.trim().isEmpty) {
+      return 'Enter a reason for this adjustment.';
+    }
+
+    final period = DateTime.now().toIso8601String().substring(0, 7);
+
     try {
-      final salaries=await _turso.query('SELECT salary_id,basic,bonus,deductions,overtime,pay_status FROM monthly_salaries WHERE user_id=? AND period=? LIMIT 1',[int.parse(e.dbId!),period]);
-      int salaryId;
-      if(salaries.isEmpty) {
-        final created=await _turso.query("INSERT INTO monthly_salaries(salary_id,user_id,period,basic,bonus,deductions,overtime,pay_status) SELECT COALESCE(MAX(salary_id),0)+1,?,?,?,?,?,?,'Pending' FROM monthly_salaries RETURNING salary_id",[int.parse(e.dbId!),period,e.basic,e.bonus,e.deductions,e.overtime]);
-        salaryId=(created.first['salary_id'] as num).toInt();
-      } else { salaryId=(salaries.first['salary_id'] as num).toInt(); }
-      if(isBonus) {
-        await _turso.query('INSERT INTO bonuses(bonus_id,user_id,salary_id,bonus_type,amount,reason) SELECT COALESCE(MAX(bonus_id),0)+1,?,?,?,?,? FROM bonuses',[int.parse(e.dbId!),salaryId,'Manual',amount,reason]);
-        e.bonus+=amount;
-        await _turso.query('UPDATE monthly_salaries SET bonus=? WHERE salary_id=?',[e.bonus,salaryId]);
+      final salaries = await _turso.query(
+        '''
+        SELECT salary_id, basic, bonus, deductions, overtime, pay_status
+        FROM monthly_salaries
+        WHERE user_id = ? AND period = ?
+        ORDER BY salary_id DESC
+        LIMIT 1
+        ''',
+        [userId, period],
+      );
+
+      final currentBonus = salaries.isEmpty
+          ? e.bonus
+          : (salaries.first['bonus'] as num?)?.toDouble() ?? 0.0;
+      final currentDeductions = salaries.isEmpty
+          ? e.deductions
+          : (salaries.first['deductions'] as num?)?.toDouble() ?? 0.0;
+
+      final newBonus = isBonus ? currentBonus + amount : currentBonus;
+      final newDeductions = isBonus
+          ? currentDeductions
+          : currentDeductions + amount;
+
+      if (salaries.isEmpty) {
+        await _turso.query(
+          '''
+          INSERT INTO monthly_salaries
+            (salary_id, user_id, period, basic, bonus, deductions, overtime, pay_status)
+          VALUES
+            ((SELECT COALESCE(MAX(salary_id), 0) + 1 FROM monthly_salaries),
+             ?, ?, ?, ?, ?, ?, ?)
+          ''',
+          [
+            userId,
+            period,
+            e.basic,
+            newBonus,
+            newDeductions,
+            e.overtime,
+            e.payStatus,
+          ],
+        );
       } else {
-        await _turso.query("INSERT INTO deductions(deduction_id,user_id,salary_id,deduction_type,amount,reason,status) SELECT COALESCE(MAX(deduction_id),0)+1,?,?,'Manual',?,?,'approved' FROM deductions",[int.parse(e.dbId!),salaryId,amount,reason]);
-        e.deductions+=amount;
-        await _turso.query('UPDATE monthly_salaries SET deductions=? WHERE salary_id=?',[e.deductions,salaryId]);
+        final salaryId = salaries.first['salary_id'];
+        await _turso.query(
+          '''
+          UPDATE monthly_salaries
+          SET bonus = ?, deductions = ?
+          WHERE salary_id = ?
+          ''',
+          [newBonus, newDeductions, salaryId],
+        );
       }
-      notifyListeners(); return null;
-    } catch(e) { return ErrorMapper.toUserMessage(e); }
+
+      // Update the in-memory employee only after the database write succeeds.
+      e.bonus = newBonus;
+      e.deductions = newDeductions;
+      notifyListeners();
+      return null;
+    } catch (error) {
+      return ErrorMapper.toUserMessage(error);
+    }
   }
 
   Future<String?> setPayrollPaid() async {
@@ -1120,8 +1655,22 @@ class AppState extends ChangeNotifier {
   }
 
   Future<String?> markNotificationsRead() async {
-    try { await _turso.query('UPDATE notifications SET is_read=1'); for(final n in notifications) { n.read=true; } notifyListeners(); return null; }
-    catch(e) { return ErrorMapper.toUserMessage(e); }
+    try {
+      // HR inbox contains employee leave and daily-permission requests only.
+      await _turso.query('''
+        UPDATE notifications SET is_read = 1
+        WHERE (lower(message) LIKE '%requested a daily permission to leave early today%' OR lower(message) LIKE '%submitted a%leave request%')
+          AND (user_id IS NULL OR user_id IN (
+            SELECT user_id FROM users
+            WHERE lower(trim(COALESCE(role, ''))) <> 'employee'
+          ))
+      ''');
+      for (final n in notifications.where((n) => n.message.toLowerCase().contains('daily permission') || n.message.toLowerCase().contains('leave request'))) { n.read = true; }
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
   }
 
   Future<String?> deleteAnnouncement(Announcement a) async {
@@ -1129,14 +1678,82 @@ class AppState extends ChangeNotifier {
     catch(e) { return ErrorMapper.toUserMessage(e); }
   }
 
-  Future<String?> createAnnouncement(Announcement a) async {
-    try { final rows=await _turso.query('INSERT INTO announcements(announcement_id,title,body,audience,publish_date,status) SELECT COALESCE(MAX(announcement_id),0)+1,?,?,?,?,? FROM announcements RETURNING announcement_id',[a.title,a.body,a.audience,isoDate(a.date),a.status]); final saved=Announcement(a.title,a.body,a.audience,a.date,a.status,dbId:'${rows.first['announcement_id']}'); announcements.insert(0,saved); notifyListeners(); return null; }
-    catch(e) { return ErrorMapper.toUserMessage(e); }
+  String _announcementStatusForDb(String status) {
+    final value = status.trim().toLowerCase();
+    const allowed = {'draft', 'scheduled', 'published'};
+    if (!allowed.contains(value)) {
+      throw ArgumentError('Announcement status must be Draft, Scheduled, or Published.');
+    }
+    return value;
   }
 
-  Future<String?> updateAnnouncementStatus(Announcement a,String status) async {
-    try { await _turso.query('UPDATE announcements SET status=? WHERE announcement_id=?',[status,int.parse(a.dbId!)]); a.status=status; notifyListeners(); return null; }
-    catch(e) { return ErrorMapper.toUserMessage(e); }
+  String _announcementStatusForUi(String status) {
+    final value = status.trim().toLowerCase();
+    if (value.isEmpty) return 'Draft';
+    return value[0].toUpperCase() + value.substring(1);
+  }
+
+  Future<String?> createAnnouncement(Announcement a) async {
+    try {
+      final dbStatus = _announcementStatusForDb(a.status);
+      final rows = await _turso.query('''
+        INSERT INTO announcements(announcement_id,title,body,audience,publish_date,status)
+        SELECT COALESCE(MAX(announcement_id),0)+1,?,?,?,?,?
+        FROM announcements
+        RETURNING announcement_id
+      ''', [a.title, a.body, a.audience, isoDate(a.date), dbStatus]);
+      final saved = Announcement(a.title, a.body, a.audience, a.date,
+        _announcementStatusForUi(dbStatus), dbId: '${rows.first['announcement_id']}');
+      announcements.insert(0, saved);
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
+  }
+
+  Future<String?> broadcastAnnouncement(String title, String body) async {
+    if (!TursoConfig.configured) return 'Turso is not configured.';
+    final cleanTitle = title.trim();
+    final cleanBody = body.trim();
+    if (cleanTitle.isEmpty || cleanBody.isEmpty) return 'Enter an announcement title and message.';
+    try {
+      final created = await _turso.query('''
+        INSERT INTO announcements (announcement_id, title, body, audience, publish_date, status)
+        SELECT COALESCE(MAX(announcement_id), 0) + 1, ?, ?, 'all', date('now', '+2 hours'), 'published'
+        FROM announcements
+        RETURNING announcement_id
+      ''', [cleanTitle, cleanBody]);
+      final announcementId = created.isEmpty ? null : created.first['announcement_id'];
+      await _turso.query('''
+        INSERT INTO notifications (user_id, category, message, is_read)
+        SELECT user_id, 'announcement', ?, 0
+        FROM users
+        WHERE COALESCE(is_active, 1) = 1
+          AND lower(trim(COALESCE(role, 'employee'))) = 'employee'
+      ''', ['Company announcement: $cleanTitle — $cleanBody']);
+      announcements.insert(0, Announcement(cleanTitle, cleanBody, 'all', today, 'Published', dbId: announcementId?.toString()));
+      await _refreshNotifications();
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
+  }
+
+  Future<String?> updateAnnouncementStatus(Announcement a, String status) async {
+    try {
+      final dbStatus = _announcementStatusForDb(status);
+      await _turso.query(
+        'UPDATE announcements SET status=? WHERE announcement_id=?',
+        [dbStatus, int.parse(a.dbId!)],
+      );
+      a.status = _announcementStatusForUi(dbStatus);
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return ErrorMapper.toUserMessage(e);
+    }
   }
 
   Future<String?> addCandidate(Candidate c) async {
@@ -1145,8 +1762,19 @@ class AppState extends ChangeNotifier {
   }
 
   Future<String?> updateCandidateStage(Candidate c,String stage) async {
-    try { await _turso.query('UPDATE candidates SET stage=? WHERE candidate_id=?',[stage,int.parse(c.dbId!)]); c.stage=stage; notifyListeners(); return null; }
-    catch(e) { return ErrorMapper.toUserMessage(e); }
+    try {
+      await _turso.query(
+        'UPDATE candidates SET stage=?, rejected_at=CASE WHEN ?=\'Rejected\' THEN CURRENT_TIMESTAMP ELSE NULL END WHERE candidate_id=?',
+        [stage, stage, int.parse(c.dbId!)],
+      );
+      if (stage == 'Accepted') {
+        candidates.removeWhere((candidate) => candidate.dbId == c.dbId);
+      } else {
+        c.stage = stage;
+      }
+      notifyListeners();
+      return null;
+    } catch(e) { return ErrorMapper.toUserMessage(e); }
   }
 
   Future<String?> updateVacancy(Vacancy old,Vacancy v) async {
@@ -1167,4 +1795,9 @@ class AppState extends ChangeNotifier {
       );
 
   void resetPermissions(String role) => update(() => _permissions.remove(role));
+}
+
+String _documentMime(String name) {
+  final ext = name.toLowerCase().split('.').last;
+  return switch (ext) { 'pdf' => 'application/pdf', 'png' => 'image/png', 'jpg' || 'jpeg' => 'image/jpeg', 'gif' => 'image/gif', 'txt' => 'text/plain', _ => 'application/octet-stream' };
 }

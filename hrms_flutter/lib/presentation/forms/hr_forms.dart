@@ -13,17 +13,31 @@ import '../../domain/entities/notification.dart';
 import '../../domain/entities/recruitment.dart';
 import '../state/app_state.dart';
 
-void employeeForm(BuildContext context, AppState state, [Employee? e]) {
+String _nextEmployeeCode(AppState state) {
+  final usedCodes = state.employees
+      .map((employee) => employee.id.trim().toUpperCase())
+      .where((code) => code.isNotEmpty)
+      .toSet();
+  var candidate = 1130;
+  while (usedCodes.contains('EMP-$candidate')) {
+    candidate++;
+  }
+  return 'EMP-$candidate';
+}
+
+void employeeForm(BuildContext context, AppState state, [Employee? e, String initialName = '']) {
+  final suggestedEmployeeCode = e?.id ?? _nextEmployeeCode(state);
   formDialog(
     context,
     title: e == null ? 'Add employee' : 'Edit employee',
     submitLabel: e == null ? 'Add employee' : 'Save changes',
     fields: [
       const Field('photo', 'Upload profile picture', type: FieldType.file),
-      Field('name', 'Full name', required: true, initial: e?.name ?? ''),
+      Field('name', 'Full name', required: true, initial: e?.name ?? initialName),
       Field('email', 'Email', type: FieldType.email, required: true, initial: e?.email ?? ''),
+      if (e == null) const Field('password', 'Initial password', type: FieldType.password, required: true),
       Field('phone', 'Phone number', initial: e?.phone ?? ''),
-      Field('id', 'Employee ID', required: true, initial: e?.id ?? 'EMP-${1130 + state.employees.length}'),
+      Field('id', 'Employee ID', required: true, initial: suggestedEmployeeCode),
       Field(
         'department',
         'Department',
@@ -59,17 +73,22 @@ void employeeForm(BuildContext context, AppState state, [Employee? e]) {
     ],
     validate: (v) {
       if (!v['email']!.contains('@')) return 'Enter a valid email address.';
+      if (e == null && (v['password'] ?? '').trim().length < 6) return 'Password must be at least 6 characters.';
       final salary = double.tryParse(v['salary']!);
       if (salary == null || salary < 0) return 'Salary must be a positive number.';
-      if (state.employees.any((x) => x != e && x.id == v['id'])) {
-        return 'That employee ID is already in use.';
+      final enteredCode = v['id']!.trim().toUpperCase();
+      if (enteredCode.isEmpty) return 'Enter an employee ID.';
+      if (state.employees.any(
+        (x) => x != e && x.id.trim().toUpperCase() == enteredCode,
+      )) {
+        return 'That employee ID is already in use. Choose another one.';
       }
       return null;
     },
     onSubmitFiles: (v, files) async {
       final photo = files['photo'];
       final draft = Employee(
-        id: v['id']!,
+        id: v['id']!.trim(),
         name: v['name']!,
         email: v['email']!,
         phone: v['phone']!,
@@ -79,6 +98,7 @@ void employeeForm(BuildContext context, AppState state, [Employee? e]) {
         basic: double.parse(v['salary']!),
         status: v['status']!,
         payStatus: e?.payStatus ?? 'Pending',
+        role: e?.role ?? 'employee',
         bonus: e?.bonus ?? 0,
         deductions: e?.deductions ?? 0,
         overtime: e?.overtime ?? 0,
@@ -88,6 +108,7 @@ void employeeForm(BuildContext context, AppState state, [Employee? e]) {
         draft,
         photoBytes: photo?.bytes,
         photoName: photo?.name,
+        password: e == null ? v['password'] : null,
       );
       toast(error ?? (e == null ? '${v['name']} added' : 'Employee updated'));
     },
@@ -141,6 +162,36 @@ void uploadForm(BuildContext context, AppState state, [Employee? employee]) {
   );
 }
 
+
+void renewDocumentForm(BuildContext context, AppState state, DocumentRecord document) {
+  if (!state.employees.any((e) => e.dbId == document.employeeId)) { toast('The employee linked to this document could not be found.'); return; }
+  formDialog(
+    context,
+    title: 'Renew ${document.type}',
+    subtitle: 'This updates the existing document record for ${document.employee}.',
+    submitLabel: 'Save renewal',
+    fields: [
+      Field('expires', 'New expiration date', type: FieldType.date, required: true, initial: document.expires == null ? '' : isoDate(document.expires!)),
+      const Field('file', 'Replacement document', type: FieldType.file, required: true),
+    ],
+    validate: (v) => DateTime.tryParse(v['expires'] ?? '') == null ? 'Choose a valid expiration date.' : null,
+    onSubmitFiles: (v, files) async {
+      final file = files['file'];
+      if (file == null || file.bytes == null) {
+        toast('Choose the renewed document file.');
+        return;
+      }
+      final error = await state.renewDocument(
+        document,
+        DateTime.parse(v['expires']!),
+        bytes: file.bytes!,
+        fileName: file.name,
+      );
+      toast(error ?? 'Document renewed and existing record updated.');
+    },
+  );
+}
+
 void announcementForm(BuildContext context, AppState state) {
   formDialog(
     context,
@@ -173,6 +224,23 @@ void announcementForm(BuildContext context, AppState state) {
       final a=Announcement(v['title']!,v['body']!,v['audience']!,DateTime.tryParse(v['date']!)??state.today,v['status']!);
       final error=await state.createAnnouncement(a);
       toast(error ?? 'Announcement saved to Turso');
+    },
+  );
+}
+
+void broadcastAnnouncementForm(BuildContext context, AppState state) {
+  formDialog(
+    context,
+    title: 'Send company announcement',
+    subtitle: 'This message will be saved and sent to every active employee.',
+    submitLabel: 'Send to all employees',
+    fields: const [
+      Field('title', 'Announcement title', required: true),
+      Field('body', 'Message', type: FieldType.multiline, required: true),
+    ],
+    onSubmit: (v) async {
+      final error = await state.broadcastAnnouncement(v['title']!, v['body']!);
+      toast(error ?? 'Announcement sent to all active employees');
     },
   );
 }
@@ -284,7 +352,9 @@ void salaryForm(
     ],
     validate: (v) {
       final amount = double.tryParse(v['amount']!);
-      return amount == null || amount < 0 ? 'Enter a positive number.' : null;
+      if (amount == null || !amount.isFinite || amount <= 0) return 'Enter an amount greater than zero.';
+      if (kind != SalaryChange.salary && (v['note'] ?? '').trim().isEmpty) return 'Enter a reason for this adjustment.';
+      return null;
     },
     preview: (v) {
       final (basic, bonus, deductions) = apply(v);

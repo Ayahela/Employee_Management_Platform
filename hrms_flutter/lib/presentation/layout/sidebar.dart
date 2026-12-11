@@ -21,8 +21,7 @@ class Sidebar extends StatelessWidget {
     final state = AppScope.of(context);
     final active = current == AppPage.profile ? AppPage.employees : current;
     int badge(AppPage p) => switch (p) {
-          AppPage.leave => state.pendingLeaves,
-          AppPage.earlyDeparture => state.earlyDepartureRequests.where((r) => '${r['status']}' == 'Pending').length,
+          AppPage.dailyPermissions => state.pendingDailyPermissions,
           AppPage.notifications => state.unread,
           AppPage.documents =>
             state.documents.where((d) => d.status == 'Expiring').length,
@@ -161,4 +160,6 @@ class Sidebar extends StatelessWidget {
       ),
     );
   }
+
+
 }

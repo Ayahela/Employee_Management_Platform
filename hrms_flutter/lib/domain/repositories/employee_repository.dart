@@ -5,7 +5,7 @@ import '../entities/employee.dart';
 
 abstract interface class EmployeeRepository {
   Future<List<Employee>> getEmployees(List<Department> departments);
-  Future<String> createEmployee(Employee employee, String? departmentId);
+  Future<String> createEmployee(Employee employee, String? departmentId, String password);
   Future<void> updateEmployee(Employee employee, String? departmentId);
   Future<void> updatePhotoPath(String dbId, String photoPath);
   Future<void> deleteEmployee(String dbId);

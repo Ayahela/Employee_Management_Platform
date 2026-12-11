@@ -16,9 +16,30 @@ import '../forms/document_actions.dart';
 import '../forms/hr_forms.dart';
 import '../forms/payslip_dialog.dart';
 
-class EmployeesPage extends StatelessWidget {
-  const EmployeesPage({super.key, this.initialQuery = ''});
+class EmployeesPage extends StatefulWidget {
+  const EmployeesPage({super.key, this.initialQuery = '', this.initialName = ''});
   final String initialQuery;
+  final String initialName;
+
+  @override
+  State<EmployeesPage> createState() => _EmployeesPageState();
+}
+
+class _EmployeesPageState extends State<EmployeesPage> {
+  bool _openedPrefilledForm = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_openedPrefilledForm && widget.initialName.trim().isNotEmpty) {
+      _openedPrefilledForm = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          employeeForm(context, AppScope.of(context), null, widget.initialName);
+        }
+      });
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -48,7 +69,7 @@ class EmployeesPage extends StatelessWidget {
         AppTable<Employee>(
           title: 'Employee directory',
           rows: state.employees,
-          initialQuery: initialQuery,
+          initialQuery: widget.initialQuery,
           minWidth: 1150,
           searchText: (e) => '${e.name} ${e.email} ${e.id}',
           filters: [

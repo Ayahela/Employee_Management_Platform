@@ -18,16 +18,19 @@ class DashboardPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
-    final pending = state.earlyDepartureRequests.where((r) => '${r['status']}' == 'Pending').toList();
     final activeEmployees = state.employees.where((e) => e.status == 'Active').toList();
     final todayAttendance = state.attendance.where((a) => a.date != null && sameDay(a.date!, state.today) && a.checkInAt != null).toList();
     final presentIds = todayAttendance.map((a) => a.employeeId).whereType<String>().toSet();
     final presentCount = presentIds.length;
-    // Annual leave requests are intentionally out of scope; absence is based
-    // only on active employees who have no check-in record today.
-    final absentCount = (activeEmployees.length - presentCount).clamp(0, activeEmployees.length);
+    final workingToday = state.isWorkingDay(state.today);
+    // Configured weekend days and public holidays are not absence days.
+    final absentCount = !workingToday
+        ? 0
+        : (activeEmployees.length - presentCount).clamp(0, activeEmployees.length);
     final payrollTotal = activeEmployees.fold<double>(0, (sum, e) => sum + e.basic + e.bonus + e.overtime - e.deductions);
-    final attendanceRate = activeEmployees.isEmpty ? 0.0 : presentCount * 100 / activeEmployees.length;
+    final attendanceRate = !workingToday || activeEmployees.isEmpty
+        ? 0.0
+        : presentCount * 100 / activeEmployees.length;
     final recentEmployees = [...state.employees]..sort((a, b) => b.hired.compareTo(a.hired));
 
     Widget people(String title, List<(String, String)> items, {String? badge, String? action, void Function(String name)? onAction}) => AppCard(
@@ -52,7 +55,7 @@ class DashboardPage extends StatelessWidget {
           StatData('Total employees', '${state.dashboardSummary['active_employees'] ?? activeEmployees.length}', 'Active employees', AppColors.success),
           StatData('Attendance records today', '${state.dashboardSummary['attendance_records_today'] ?? presentCount}', 'Recorded check-ins', AppColors.success),
           StatData('Absent today', '$absentCount', 'Based on attendance records', AppColors.danger),
-          StatData('Pending permissions', '${state.dashboardSummary['pending_early_departure_requests'] ?? pending.length}', 'Early-departure requests', AppColors.warning),
+          StatData('Pending daily permissions', '${state.pendingDailyPermissions}', 'Awaiting HR approval', AppColors.warning),
           StatData('Total departments', '${state.departments.length}', 'Organization units'),
           StatData('Performance reviews', '${state.dashboardSummary['performance_reviews_this_month'] ?? state.performanceReviews.length}', 'This month', AppColors.secondary),
           StatData('Payroll overview', (state.dashboardSummary['monthly_net_payroll'] ?? state.dashboardSummary['active_monthly_net_payroll'] ?? payrollTotal).toString(), 'Net monthly payroll', AppColors.secondary),
@@ -61,7 +64,6 @@ class DashboardPage extends StatelessWidget {
           title: 'Quick actions',
           child: Wrap(spacing: 8, runSpacing: 8, children: [
             FilledButton(onPressed: () => employeeForm(context, state), child: const Text('Add employee')),
-            OutlinedButton(onPressed: () => goTo(context, AppPage.earlyDeparture.route), child: const Text('Review early-departure permissions')),
             OutlinedButton(onPressed: () => goTo(context, AppPage.payroll.route), child: const Text('Run payroll')),
             OutlinedButton(onPressed: () => announcementForm(context, state), child: const Text('Post announcement')),
             OutlinedButton(onPressed: () => uploadForm(context, state), child: const Text('Upload document')),
@@ -71,7 +73,7 @@ class DashboardPage extends StatelessWidget {
         Columns(minWidth: 380, flex: const [3, 2], children: [
           AppCard(
             title: 'Today attendance overview',
-            note: 'Present / active employees',
+            note: workingToday ? 'Present / active employees' : 'Weekly day off / public holiday',
             child: LineChart([('Today', attendanceRate)], min: 0, max: 100, suffix: '%'),
           ),
           AppCard(
@@ -84,23 +86,6 @@ class DashboardPage extends StatelessWidget {
             title: 'Employees by department',
             note: 'Current employee count',
             child: BarChart([for (final d in state.departments) (d.name, state.employees.where((e) => e.department == d.name).length.toDouble())]),
-          ),
-          AppCard(
-            title: 'Early-departure requests',
-            note: 'Requests stored in Turso',
-            child: BarChart([('Pending', pending.length.toDouble()), ('Approved', state.earlyDepartureRequests.where((r) => '${r['status']}' == 'Approved').length.toDouble()), ('Rejected', state.earlyDepartureRequests.where((r) => '${r['status']}' == 'Rejected').length.toDouble())], color: AppColors.primary),
-          ),
-          AppCard(
-            title: 'Pending early-departure approvals',
-            child: pending.isEmpty
-                ? const EmptyState(title: "You're all caught up", message: 'No requests are waiting.')
-                : Column(children: [
-                    for (final r in pending.take(3))
-                      ListRow(title: state.employees.where((e) => e.dbId == '${r['employee_id']}').firstOrNull?.name ?? 'Employee ${r['employee_id']}', subtitle: '${r['request_date']} · ${r['departure_time']} · ${r['reason'] ?? ''}', actions: [
-                        SmallButton('Approve', () => state.reviewEarlyDeparture('${r['id']}', 'Approved').then((err) => toast(err ?? 'Request approved'))),
-                        SmallButton('Reject', () => state.reviewEarlyDeparture('${r['id']}', 'Rejected').then((err) => toast(err ?? 'Request rejected')), danger: true),
-                      ]),
-                  ]),
           ),
         ]),
         Columns(children: [

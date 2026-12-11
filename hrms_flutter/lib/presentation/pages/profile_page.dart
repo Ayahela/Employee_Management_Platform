@@ -23,7 +23,7 @@ class ProfilePage extends StatefulWidget {
 }
 
 class _ProfilePageState extends State<ProfilePage> {
-  late int _tab = widget.initialTab.clamp(0, 5);
+  late int _tab = widget.initialTab.clamp(0, 4);
 
   @override
   Widget build(BuildContext context) {
@@ -52,9 +52,7 @@ class _ProfilePageState extends State<ProfilePage> {
         ]),
       2 => rows([for(final a in state.attendance.where((a)=>a.employeeId==e.dbId))
         (a.date==null?'Date unavailable':formatDate(a.date!), 'In ${a.checkIn} · Out ${a.checkOut}', a.status)]),
-      3 => rows([for(final r in state.earlyDepartureRequests.where((r)=>'${r['employee_id']}'==e.dbId))
-        ('${r['request_date']}', 'Departure ${r['departure_time']} · ${r['reason']??''}', '${r['status']}')]),
-      4 => Column(children: [
+      3 => Column(children: [
           ListRow(title: DateTime.now().toIso8601String().substring(0,7), subtitle: 'Net ${money(e.net)} · ${e.payStatus}', avatar: e.name, image: e.photo, actions: [SmallButton('Payslip', () => payslipDialog(context, e))]),
         ]),
       _ when TursoConfig.configured => Column(children: [
@@ -62,7 +60,7 @@ class _ProfilePageState extends State<ProfilePage> {
             const Padding(padding: EdgeInsets.all(12), child: Text('No documents uploaded yet.')),
           for (final d in state.documents.where((d) => d.employeeId == e.dbId))
             ListRow(title: d.type, subtitle: 'Uploaded ${formatDate(d.uploaded)}', avatar: 'PDF', badge: d.status, actions: [
-              SmallButton('Open', () => openDocument(state, d)),
+              SmallButton('Open', () => openDocument(context, state, d)),
             ]),
         ]),
       _ => const EmptyState(title: 'Turso is not connected', message: 'Connect to Turso to load employee documents.'),
@@ -79,7 +77,7 @@ class _ProfilePageState extends State<ProfilePage> {
       children: [
         AppCard(child: ListRow(title: e.name, subtitle: '${e.id} · ${e.email}', image: e.photo, badge: e.status)),
         PageTabs(
-          labels: const ['Personal Information', 'Job Information', 'Attendance History', 'Early Departure History', 'Salary Information', 'Documents'],
+          labels: const ['Personal Information', 'Job Information', 'Attendance History', 'Salary Information', 'Documents'],
           selected: _tab,
           onSelect: (i) => setState(() => _tab = i),
         ),

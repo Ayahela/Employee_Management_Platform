@@ -5,7 +5,6 @@ import '../state/app_scope.dart';
 import '../state/app_state.dart';
 import '../../core/utils/date_time_utils.dart';
 import '../../core/utils/format_utils.dart';
-import '../../domain/entities/employee.dart';
 import '../../domain/entities/document_record.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/app_table.dart';
@@ -13,7 +12,6 @@ import '../../core/widgets/common.dart';
 import '../../core/widgets/dialogs.dart';
 import '../forms/document_actions.dart';
 import '../forms/hr_forms.dart';
-import '../forms/payslip_dialog.dart';
 
 class DocumentsPage extends StatelessWidget {
   const DocumentsPage({super.key});
@@ -21,49 +19,145 @@ class DocumentsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
-    String expiry(DocumentRecord d) => d.expires == null ? 'No expiry' : formatDate(d.expires!);
+    final now = DateTime.now();
+    final warningLimit = now.add(const Duration(days: 60));
+
+    String expiry(DocumentRecord document) => document.expires == null
+        ? 'No expiry'
+        : formatDate(document.expires!);
+
+    final expiringDocuments = state.documents.where((document) {
+      final expires = document.expires;
+      return expires != null &&
+          !expires.isBefore(DateTime(now.year, now.month, now.day)) &&
+          !expires.isAfter(warningLimit);
+    }).toList()
+      ..sort((a, b) => a.expires!.compareTo(b.expires!));
+
+    final expiredDocuments = state.documents.where((document) {
+      final expires = document.expires;
+      return expires != null && expires.isBefore(DateTime(now.year, now.month, now.day));
+    }).toList()
+      ..sort((a, b) => b.expires!.compareTo(a.expires!));
+
+    final activeContracts = state.documents.where((document) =>
+        document.type.toLowerCase().contains('contract') &&
+        (document.expires == null || document.expires!.isAfter(now))).length;
 
     return PageBody(
       title: 'Documents & Contracts',
       subtitle: 'Track employee files and contract expiry.',
-      actions: [FilledButton.icon(onPressed: () => uploadForm(context, state), icon: const Icon(Icons.upload, size: 18), label: const Text('Upload document'))],
+      actions: [
+        FilledButton.icon(
+          onPressed: () => uploadForm(context, state),
+          icon: const Icon(Icons.upload, size: 18),
+          label: const Text('Upload document'),
+        ),
+      ],
       children: [
         if (state.loadError != null)
-          AppCard(child: Text('Could not load data: ${state.loadError}', style: const TextStyle(color: AppColors.danger))),
+          AppCard(
+            child: Text(
+              'Could not load data: ${state.loadError}',
+              style: const TextStyle(color: AppColors.danger),
+            ),
+          ),
         StatGrid([
           StatData('Total documents', '${state.documents.length}', 'All employees'),
-          StatData('Active contracts', '${state.documents.where((d) => d.type.toLowerCase().contains('contract') && (d.expires == null || d.expires!.isAfter(DateTime.now()))).length}', 'In force', AppColors.success),
-          StatData('Expiring contracts', '${state.documents.where((d) => d.expires != null && d.expires!.isAfter(DateTime.now()) && d.expires!.isBefore(DateTime.now().add(const Duration(days: 60)))).length}', 'Within 60 days', AppColors.warning),
-          StatData('Expired contracts', '${state.documents.where((d) => d.expires != null && d.expires!.isBefore(DateTime.now())).length}', 'Renew or close', AppColors.danger),
+          StatData('Active contracts', '$activeContracts', 'In force', AppColors.success),
+          StatData('Expiring documents', '${expiringDocuments.length}', 'Within 60 days', AppColors.warning),
+          StatData('Expired documents', '${expiredDocuments.length}', 'Need renewal', AppColors.danger),
         ]),
         AppCard(
-          title: 'Expiry warnings',
-          child: Column(children: [
-            ListRow(title: 'Chloe Martin: employment contract expired', subtitle: 'Expired 22 Nov 2026', badge: 'Expired', actions: [SmallButton('Renew', () => uploadForm(context, state))]),
-            ListRow(title: 'Daniel Okafor: contract ends in 12 days', subtitle: 'Ends 8 Dec 2026', badge: 'Expiring', actions: [SmallButton('Renew', () => uploadForm(context, state))]),
-          ]),
+          title: 'Expiry warnings — next 60 days',
+          child: expiringDocuments.isEmpty
+              ? const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 16),
+                  child: Center(child: Text('No documents are close to expiry.')),
+                )
+              : Column(
+                  children: expiringDocuments.map((document) {
+                    final daysLeft = document.expires!
+                        .difference(DateTime(now.year, now.month, now.day))
+                        .inDays;
+                    return ListRow(
+                      title: '${document.employee}: ${document.type}',
+                      subtitle: 'Expires ${formatDate(document.expires!)} · $daysLeft day(s) left',
+                      badge: daysLeft == 0 ? 'Expires today' : 'Expiring',
+                      actions: [
+                        SmallButton(
+                          'Renew',
+                          () => renewDocumentForm(context, state, document),
+                        ),
+                      ],
+                    );
+                  }).toList(),
+                ),
         ),
+        if (expiredDocuments.isNotEmpty)
+          AppCard(
+            title: 'Already expired',
+            child: Column(
+              children: expiredDocuments.map((document) {
+                return ListRow(
+                  title: '${document.employee}: ${document.type}',
+                  subtitle: 'Expired ${formatDate(document.expires!)}',
+                  badge: 'Expired',
+                  actions: [
+                    SmallButton(
+                      'Renew',
+                      () => renewDocumentForm(context, state, document),
+                    ),
+                  ],
+                );
+              }).toList(),
+            ),
+          ),
         AppTable<DocumentRecord>(
           title: 'Documents',
           rows: state.documents,
           minWidth: 1050,
-          searchText: (d) => '${d.employee} ${d.type}',
+          searchText: (document) => '${document.employee} ${document.type}',
           filters: [
-            TableFilter('Type', AppConstants.documentTypes, (d) => d.type),
-            TableFilter('Expiry', const ['Valid', 'Expiring', 'Expired'], (d) => d.status),
+            TableFilter('Type', AppConstants.documentTypes, (document) => document.type),
+            TableFilter('Expiry', const ['Valid', 'Expiring', 'Expired'], (document) => document.status),
           ],
           columns: [
-            Col('Employee', (d) => PersonCell(d.employee), flex: 16, sort: (d) => d.employee),
-            Col('Document type', (d) => textCell(d.type), flex: 17, sort: (d) => d.type),
-            Col('Uploaded', (d) => textCell(formatDate(d.uploaded)), sort: (d) => d.uploaded),
-            Col('Expires', (d) => textCell(expiry(d)), sort: (d) => d.expires ?? DateTime(9999)),
-            Col('Status', (d) => StatusBadge(d.status), flex: 8, sort: (d) => d.status),
+            Col('Employee', (document) => PersonCell(document.employee), flex: 16, sort: (document) => document.employee),
+            Col('Document type', (document) => textCell(document.type), flex: 17, sort: (document) => document.type),
+            Col('Uploaded', (document) => textCell(formatDate(document.uploaded)), sort: (document) => document.uploaded),
+            Col('Expires', (document) => textCell(expiry(document)), sort: (document) => document.expires ?? DateTime(9999)),
+            Col('Status', (document) => StatusBadge(document.status), flex: 8, sort: (document) => document.status),
             Col(
               'Actions',
-              (d) => Wrap(spacing: 4, runSpacing: 4, children: [
-                SmallButton('Preview', () => d.path != null ? openDocument(state, d) : detailDialog(context, d.type, d.employee, [('Owner', d.employee), ('Expires', expiry(d)), ('Preview', 'Connect file storage to show the file')])),
-                SmallButton('Download', () => d.path != null ? openDocument(state, d) : toast('Download is not connected yet')),
-              ]),
+              (document) => Wrap(
+                spacing: 4,
+                runSpacing: 4,
+                children: [
+                  SmallButton(
+                    'Preview',
+                    () => document.path != null
+                        ? openDocument(context, state, document)
+                        : detailDialog(
+                            context,
+                            document.type,
+                            document.employee,
+                            [
+                              ('Owner', document.employee),
+                              ('Expires', expiry(document)),
+                              ('Preview', 'No file is attached to this document record'),
+                            ],
+                          ),
+                  ),
+                  SmallButton('Renew', () => renewDocumentForm(context, state, document)),
+                  SmallButton(
+                    'Download',
+                    () => document.path != null
+                        ? openDocument(context, state, document)
+                        : toast('Download is not connected yet'),
+                  ),
+                ],
+              ),
               flex: 15,
             ),
           ],

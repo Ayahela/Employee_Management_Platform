@@ -30,7 +30,7 @@ class _SettingsPageState extends State<SettingsPage> {
     formDialog(
       context,
       title: 'Weekend days',
-      subtitle: 'Choose which days of the week are non-working days across attendance and leave.',
+      subtitle: 'Select any days of the week that your company treats as weekends.',
       fields: [
         Field('weekends', 'Weekend days', type: FieldType.multiChoice, options: dayOptions, initial: initialWeekends),
       ],
